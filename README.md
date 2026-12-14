@@ -1,45 +1,24 @@
-# Wordfreq Sprint
+# Word Frequency Sprint (Node.js 22)
 
 [![make.fun · u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636](https://make.fun/badge/u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636.svg)](https://make.fun/bounty/u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636)
 [![rank](https://make.fun/badge/u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636/duyplus2022/wordfreq-sprint/rank.svg)](https://make.fun/bounty/u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636)
-[![reward](https://make.fun/badge/u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636/duyplus2022/wordfreq-sprint/reward.svg)](https://make.fun/bounty/u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636)
+[![reward](https://make.fun/badge/u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636/duyplus2022/wordfreq-sprint/reward.svg)](https://make.fun/bounty/u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636)
 
-Entry for the make.fun bounty "Fastest Top-10 Word Frequency Sprint in Node":
-find the ten most frequent lowercase a-z words of a text and write them with
-their counts, highest count first, ties in ascending byte order. Scored on
-least CPU time among entries that pass every test.
+Zero-dependency Node.js 22 solver for the **Fastest Top-10 Word Frequency Sprint in Node** competition: reads the single `.in` file from `MAKEFUN_INPUT_DIR` (default `/input`), counts exact frequencies of lowercase `a`–`z` words, and writes the top 10 (count descending, then raw byte order ascending) to `${MAKEFUN_OUTPUT_DIR || '/output'}/${id}.out`.
 
-## How it runs
+## How it works
 
-`main.ts` (Node.js 22, standard library only) reads the single
-`/input/<id>.in` file and writes `/output/<id>.out`. Under the local grader
-it honors `MAKEFUN_INPUT_DIR` / `MAKEFUN_OUTPUT_DIR` and falls back to
-`/input` and `/output`.
+- **One aligned, sentinel-padded buffer**: the input is copied once into an `ArrayBuffer` with zero padding, so the scan never needs bounds checks and a `Uint32Array` view can compare 4 bytes at a time.
+- **1–3 letter words**: a direct-mapped `Int32Array` keyed by 5-bit-per-letter packing (letters valued 1–26). Counting is a single array access, and the word is rebuilt from its code at output time — no hashing, no strings.
+- **4+ letter words**: a flat open-addressing table (stride-4 `Int32Array` slots: length, start, hash, count) with a rotate-XOR byte hash, an avalanche finalizer, 4-byte chunk pre-checks and exact byte verification, so engineered hash collisions can never merge distinct words. The table doubles and rehashes if it ever fills past half.
+- **Selection**: only occupied slots are scanned; a quickselect over counts finds the 10th-place threshold, ties at the threshold are ordered by raw byte order (a word that begins another comes first), and strings are materialized only for the ten winners.
 
-## Approach
+## Usage
 
-- The file is read once as a `Buffer` and scanned byte by byte; a word is a
-  maximal run of bytes `a`–`z`, everything else is a separator.
-- Words of 1–3 letters are counted in a direct-indexed table
-  (26 + 26² + 26³ = 18,278 slots) with no hashing.
-- Longer words go into a custom open-addressing hash table over typed
-  arrays. The hash is FNV-1a with a murmur3 fmix32 avalanche finalizer, and
-  every probe candidate is verified by length and a full byte comparison,
-  so crafted hash collisions can never merge distinct words.
-- Only `(start, length, count)` is stored per distinct word; no string is
-  allocated per occurrence, and counts are 32-bit (safe past 65,535 and for
-  words up to 3,000 letters).
-- Ranking avoids a full sort: a size-10 min-heap over counts finds the
-  10th-largest count, entries above it win outright, and the remaining
-  places go to the lexicographically smallest tied words via a bounded
-  max-heap. Only the final ten are sorted (count descending, then word
-  ascending in byte order, a prefix word before its extensions).
+```bash
+MAKEFUN_INPUT_DIR=./input MAKEFUN_OUTPUT_DIR=./output node main.ts
+```
 
-## Verification
+## License
 
-All four public examples pass byte-for-byte, and the program was fuzzed
-against an independent Map-and-sort reference on generated cases covering
-ties at the 10th place, all-tie vocabularies, 3,000-letter words sharing a
-2,999-letter prefix, counts above 65,535, mixed whitespace (tabs, CRLF,
-lone CRs, runs), missing trailing whitespace, and fewer than ten distinct
-words.
+MIT License — see [LICENSE](./LICENSE).

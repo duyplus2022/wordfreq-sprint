@@ -1,278 +1,303 @@
-// Fastest Top-10 Word Frequency Sprint in Node.
+// Fastest Top-10 Word Frequency Sprint in Node (Node.js 22, zero dependencies).
 //
-// Reads the single /input/<id>.in file (ASCII text: lowercase a-z words
-// separated by spaces, tabs, LFs and CRs) and writes the ten most frequent
-// words to /output/<id>.out as "<word> <count>", highest count first, ties
-// in ascending byte order (a word that begins another comes first).
-//
-// Strategy for least CPU:
-//   - read the whole file once as a Buffer and scan bytes directly;
-//   - words of 1..3 letters are counted in a direct-indexed table
-//     (26 + 26^2 + 26^3 slots), with no hashing at all;
-//   - longer words go into a custom open-addressing hash table over typed
-//     arrays, keyed by (hash, length) with a full byte comparison on every
-//     probe candidate, so hash collisions can never merge distinct words;
-//   - store only (start, length, count) per distinct word — no string is
-//     allocated per occurrence;
-//   - rank by a count threshold plus bounded heaps, sorting only the
-//     final ten.
+// Strategy:
+//  - Read the single .in file once into an aligned, sentinel-padded buffer.
+//  - Words of 1-3 letters: direct-mapped Int32Array keyed by a 5-bit-per-letter
+//    packing (letters valued 1..26, absent letters 0), so counting is one
+//    array access and the word itself can be rebuilt from the code.
+//  - Words of 4+ letters: flat open-addressing table (stride 4 Int32 slots:
+//    length, start offset, hash, count) with a rotate-XOR byte hash, an
+//    avalanche finalizer, 4-byte chunk pre-checks and exact byte comparison,
+//    so hash collisions can never merge distinct words.
+//  - Selection scans only occupied slots, finds the 10th-place count with a
+//    quickselect over counts, then orders ties by raw byte order.
 
-import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
+const fs = process.getBuiltinModule('node:fs');
 
-const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
+const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 
-const inName = readdirSync(inputDir).find((n) => n.endsWith('.in'));
-if (!inName) process.exit(0);
-const outName = inName.slice(0, -3) + '.out';
+const names = fs.readdirSync(inDir);
+let inName = '';
+for (let i = 0; i < names.length; i++) {
+  if (names[i].endsWith('.in')) { inName = names[i]; break; }
+}
+const id = inName.slice(0, -3);
 
-const buf: Buffer = readFileSync(inputDir + '/' + inName);
-const n = buf.length;
+const raw = fs.readFileSync(inDir + '/' + inName);
+const n = raw.length;
 
-// ---- hash table over typed arrays -----------------------------------------
-// Capacity: power of two, sized from the input length, grown at 70% load.
-let cap = 1024;
-while (cap < n / 6 && cap < 1 << 20) cap <<= 1;
+// Aligned copy with zero sentinels: word scans always terminate, and the
+// Uint32 view below can compare 4 bytes at a time.
+const buf = new Uint8Array(new ArrayBuffer(((n + 16 + 3) >> 2) << 2));
+buf.set(raw);
+const u32 = new Uint32Array(buf.buffer);
+
+// ---- tier 1: 1-3 letter words, code = v0 + 32*v1 + 1024*v2 (v in 1..26) ----
+const shortCounts = new Int32Array(32768);
+
+// ---- tier 2: 4+ letter words, open addressing ----
+let cap = 1 << 18;
 let mask = cap - 1;
-let table = new Int32Array(cap); // entry index + 1, 0 = empty slot
-let eStart = new Int32Array(cap);
-let eLen = new Int32Array(cap);
-let eCount = new Int32Array(cap);
-let eHash = new Uint32Array(cap);
-let entries = 0;
+let table = new Int32Array(cap * 4); // [len, start, hash, count] per slot
+let used = new Int32Array(1 << 17);
+let usedLen = 0;
 
-function grow(): void {
-  const ncap = cap << 1;
-  const ntable = new Int32Array(ncap);
-  const nmask = ncap - 1;
-  const nStart = new Int32Array(ncap);
-  const nLen = new Int32Array(ncap);
-  const nCount = new Int32Array(ncap);
-  const nHash = new Uint32Array(ncap);
-  for (let e = 0; e < entries; e++) {
-    let slot = eHash[e] & nmask;
-    while (ntable[slot] !== 0) slot = (slot + 1) & nmask;
-    ntable[slot] = e + 1;
-    nStart[e] = eStart[e];
-    nLen[e] = eLen[e];
-    nCount[e] = eCount[e];
-    nHash[e] = eHash[e];
-  }
-  cap = ncap;
-  mask = nmask;
-  table = ntable;
-  eStart = nStart;
-  eLen = nLen;
-  eCount = nCount;
-  eHash = nHash;
-}
-
-// FNV-1a 32-bit with a murmur3 fmix32 avalanche finalizer.
-function hashWord(start: number, len: number): number {
-  let h = 0x811c9dc5;
-  const end = start + len;
-  for (let i = start; i < end; i++) {
-    h ^= buf[i];
-    h = Math.imul(h, 0x01000193);
-  }
-  h ^= h >>> 16;
-  h = Math.imul(h, 0x85ebca6b);
-  h ^= h >>> 13;
-  h = Math.imul(h, 0xc2b2ae35);
-  h ^= h >>> 16;
-  return h >>> 0;
-}
-
-function countWord(start: number, len: number): void {
-  const h = hashWord(start, len);
-  let slot = h & mask;
-  for (;;) {
-    const v = table[slot];
-    if (v === 0) {
-      if (entries + 1 > (cap * 7) / 10) {
-        grow();
-        slot = h & mask;
-        continue;
-      }
-      const e = entries++;
-      table[slot] = e + 1;
-      eStart[e] = start;
-      eLen[e] = len;
-      eCount[e] = 1;
-      eHash[e] = h;
-      return;
+function growTable() {
+  const old = table;
+  const oldCap = cap;
+  cap = cap << 1;
+  mask = cap - 1;
+  table = new Int32Array(cap * 4);
+  for (let s = 0; s < oldCap; s++) {
+    const o = s * 4;
+    const len = old[o];
+    if (len === 0) continue;
+    let idx = old[o + 2] & mask;
+    while (table[idx * 4] !== 0) idx = (idx + 1) & mask;
+    const t = idx * 4;
+    table[t] = len;
+    table[t + 1] = old[o + 1];
+    table[t + 2] = old[o + 2];
+    table[t + 3] = old[o + 3];
+    // refresh the occupied-slot list entry for this word
+    for (let u = 0; u < usedLen; u++) {
+      if (used[u] === s) { used[u] = idx; break; }
     }
-    const e = v - 1;
-    if (eHash[e] === h && eLen[e] === len) {
-      const s2 = eStart[e];
-      let same = true;
-      for (let i = 0; i < len; i++) {
-        if (buf[start + i] !== buf[s2 + i]) {
-          same = false;
-          break;
-        }
-      }
-      if (same) {
-        eCount[e]++;
-        return;
-      }
-    }
-    slot = (slot + 1) & mask;
   }
 }
 
-// ---- direct table for words of 1..3 letters -------------------------------
-// 26 + 26^2 + 26^3 = 18278 slots; short words (the bulk of prose-like and
-// short-word tests) are counted by direct indexing, with no hashing at all.
-// dStart keeps the first occurrence offset so ranking can compare bytes.
-const dCount = new Int32Array(18278);
-const dStart = new Int32Array(18278);
-
-function countShort(start: number, len: number): void {
-  const c0 = buf[start] - 97;
-  let idx: number;
-  if (len === 1) idx = c0;
-  else if (len === 2) idx = 26 + c0 * 26 + (buf[start + 1] - 97);
-  else idx = 702 + c0 * 676 + (buf[start + 1] - 97) * 26 + (buf[start + 2] - 97);
-  if (dCount[idx] === 0) dStart[idx] = start;
-  dCount[idx]++;
+function wordsEqual(aStart, bStart, len) {
+  // Compare 4 bytes at a time through the Uint32 view. When a word does not
+  // start on a 4-byte boundary its chunk is assembled from two neighbouring
+  // Uint32s (little-endian), so every alignment is compared exactly.
+  const aShift = (aStart & 3) << 3;
+  const bShift = (bStart & 3) << 3;
+  const a32 = aStart >> 2;
+  const b32 = bStart >> 2;
+  const chunks = len >> 2;
+  for (let c = 0; c < chunks; c++) {
+    let av = u32[a32 + c];
+    let bv = u32[b32 + c];
+    if (aShift !== 0) av = (av >>> aShift) | (u32[a32 + c + 1] << (32 - aShift));
+    if (bShift !== 0) bv = (bv >>> bShift) | (u32[b32 + c + 1] << (32 - bShift));
+    if (av !== bv) return false;
+  }
+  for (let i = chunks << 2; i < len; i++) {
+    if (buf[aStart + i] !== buf[bStart + i]) return false;
+  }
+  return true;
 }
 
-// ---- single scan over the bytes -------------------------------------------
-let i = 0;
-while (i < n) {
+// ---- scan ----
+// Single pass over the bytes: letters accumulate the rotate-XOR hash, any
+// other byte (including the zero sentinel at the end) flushes the word.
+// Short words are counted from their first bytes at flush time, so the
+// per-byte hot path is just a range check, a rotate and an XOR.
+let start = -1;
+let h = 0;
+for (let i = 0; i <= n; i++) {
   const b = buf[i];
   if (b >= 97 && b <= 122) {
-    const start = i;
-    i++;
-    while (i < n) {
-      const c = buf[i];
-      if (c < 97 || c > 122) break;
-      i++;
-    }
-    const len = i - start;
-    if (len <= 3) countShort(start, len);
-    else countWord(start, len);
-  } else {
-    i++;
+    if (start < 0) { start = i; h = 0; }
+    h = ((h << 5) | (h >>> 27)) ^ (b - 96);
+    continue;
   }
+  if (start < 0) continue;
+  const len = i - start;
+  if (len <= 3) {
+    let code = buf[start] - 96;
+    if (len > 1) code += (buf[start + 1] - 96) << 5;
+    if (len > 2) code += (buf[start + 2] - 96) << 10;
+    shortCounts[code]++;
+    start = -1;
+    continue;
+  }
+  // avalanche finalizer so low bits are well mixed for the slot mask
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x45d9f3b);
+  h ^= h >>> 16;
+  let idx = h & mask;
+  for (;;) {
+    const t = idx * 4;
+    const slotLen = table[t];
+    if (slotLen === 0) {
+      table[t] = len;
+      table[t + 1] = start;
+      table[t + 2] = h;
+      table[t + 3] = 1;
+      if (usedLen === used.length) {
+        const bigger = new Int32Array(used.length << 1);
+        bigger.set(used);
+        used = bigger;
+      }
+      used[usedLen++] = idx;
+      if (usedLen * 2 > cap) growTable();
+      break;
+    }
+    if (slotLen === len && table[t + 2] === h && wordsEqual(table[t + 1], start, len)) {
+      table[t + 3]++;
+      break;
+    }
+    idx = (idx + 1) & mask;
+  }
+  start = -1;
 }
 
-// ---- fold the short-word table into the entry list ------------------------
-for (let idx = 0; idx < 18278; idx++) {
-  const c = dCount[idx];
+// ---- collect candidates ----
+// Parallel typed arrays (no per-word object allocation):
+//   cCount[i], cStart[i] (-1 for short words), cLen[i], cCode[i] (short only),
+//   cKey1[i]/cKey2[i]: first 8 word bytes packed big-endian, zero padded,
+//   so most word comparisons resolve on two integer compares.
+let candN = 0;
+for (let code = 1; code < 32768; code++) if (shortCounts[code] !== 0) candN++;
+candN += usedLen;
+const cCount = new Int32Array(candN);
+const cStart = new Int32Array(candN);
+const cLen = new Int32Array(candN);
+const cCode = new Int32Array(candN);
+const cKey1 = new Uint32Array(candN);
+const cKey2 = new Uint32Array(candN);
+let ci = 0;
+for (let code = 1; code < 32768; code++) {
+  const c = shortCounts[code];
   if (c === 0) continue;
-  if (entries >= cap) grow();
-  const e = entries++;
-  eStart[e] = dStart[idx];
-  eLen[e] = idx < 26 ? 1 : idx < 702 ? 2 : 3;
-  eCount[e] = c;
-  eHash[e] = 0;
+  const len = code > 1024 ? 3 : code > 32 ? 2 : 1;
+  cCount[ci] = c;
+  cStart[ci] = -1;
+  cLen[ci] = len;
+  cCode[ci] = code;
+  let k1 = ((code & 31) + 96) << 24;
+  if (len > 1) k1 |= (((code >> 5) & 31) + 96) << 16;
+  if (len > 2) k1 |= (((code >> 10) & 31) + 96) << 8;
+  cKey1[ci] = k1 >>> 0;
+  ci++;
+}
+for (let u = 0; u < usedLen; u++) {
+  const t = used[u] * 4;
+  const start = table[t + 1];
+  const len = table[t];
+  cCount[ci] = table[t + 3];
+  cStart[ci] = start;
+  cLen[ci] = len;
+  cCode[ci] = 0;
+  // big-endian packing of the first 8 bytes (zero padded past the word
+  // end), so plain unsigned key comparison is byte lexicographic order
+  let k1 = 0;
+  let k2 = 0;
+  const m = len < 8 ? len : 8;
+  for (let j = 0; j < m; j++) {
+    if (j < 4) k1 = (k1 << 8) | buf[start + j];
+    else k2 = (k2 << 8) | buf[start + j];
+  }
+  if (len < 4) k1 <<= (4 - len) << 3;
+  else if (len < 8) k2 <<= (8 - len) << 3;
+  cKey1[ci] = k1 >>> 0;
+  cKey2[ci] = k2 >>> 0;
+  ci++;
 }
 
-// ---- rank without sorting everything --------------------------------------
-// 1) threshold T = 10th-largest count, from a size-10 min-heap over counts;
-// 2) winners are entries with count > T; the remaining places go to the
-//    lexicographically smallest entries with count == T (bounded max-heap);
-// 3) only the final <=10 entries are sorted.
-function wordCmp(a: number, b: number): number {
-  const la = eLen[a];
-  const lb = eLen[b];
-  const sa = eStart[a];
-  const sb = eStart[b];
+// raw byte lexicographic order on candidate indices; a word that begins
+// another comes first (zero padding makes that fall out of the key compare)
+function wordCmp(a, b) {
+  if (cKey1[a] !== cKey1[b]) return cKey1[a] < cKey1[b] ? -1 : 1;
+  if (cKey2[a] !== cKey2[b]) return cKey2[a] < cKey2[b] ? -1 : 1;
+  const la = cLen[a];
+  const lb = cLen[b];
+  if (la <= 8 && lb <= 8) return la - lb;
   const m = la < lb ? la : lb;
-  for (let k = 0; k < m; k++) {
+  const sa = cStart[a];
+  const sb = cStart[b];
+  for (let k = 8; k < m; k++) {
     const d = buf[sa + k] - buf[sb + k];
     if (d !== 0) return d;
   }
   return la - lb;
 }
 
-const finalists: number[] = [];
-if (entries <= 10) {
-  for (let e = 0; e < entries; e++) finalists.push(e);
-} else {
-  const heap: number[] = []; // min-heap of the 10 largest counts seen
-  for (let e = 0; e < entries; e++) {
-    const c = eCount[e];
-    if (heap.length < 10) {
-      heap.push(c);
-      let j = heap.length - 1;
-      while (j > 0) {
-        const p = (j - 1) >> 1;
-        if (heap[p] <= heap[j]) break;
-        const t = heap[p];
-        heap[p] = heap[j];
-        heap[j] = t;
-        j = p;
-      }
-    } else if (c > heap[0]) {
-      heap[0] = c;
-      let j = 0;
-      for (;;) {
-        const l = j * 2 + 1;
-        const r = l + 1;
-        let m = j;
-        if (l < 10 && heap[l] < heap[m]) m = l;
-        if (r < 10 && heap[r] < heap[m]) m = r;
-        if (m === j) break;
-        const t = heap[m];
-        heap[m] = heap[j];
-        heap[j] = t;
-        j = m;
-      }
-    }
-  }
-  const threshold = heap[0];
-  const tied: number[] = [];
-  for (let e = 0; e < entries; e++) {
-    if (eCount[e] > threshold) finalists.push(e);
-    else if (eCount[e] === threshold) tied.push(e);
-  }
-  const need = 10 - finalists.length;
-  if (tied.length <= need) {
-    for (const e of tied) finalists.push(e);
-  } else {
-    // keep the `need` lexicographically smallest tied entries (max-heap)
-    const sel: number[] = [];
-    for (const e of tied) {
-      if (sel.length < need) {
-        sel.push(e);
-        let j = sel.length - 1;
-        while (j > 0) {
-          const p = (j - 1) >> 1;
-          if (wordCmp(sel[p], sel[j]) >= 0) break;
-          const t = sel[p];
-          sel[p] = sel[j];
-          sel[j] = t;
-          j = p;
-        }
-      } else if (need > 0 && wordCmp(e, sel[0]) < 0) {
-        sel[0] = e;
-        let j = 0;
-        for (;;) {
-          const l = j * 2 + 1;
-          const r = l + 1;
-          let m = j;
-          if (l < sel.length && wordCmp(sel[l], sel[m]) > 0) m = l;
-          if (r < sel.length && wordCmp(sel[r], sel[m]) > 0) m = r;
-          if (m === j) break;
-          const t = sel[m];
-          sel[m] = sel[j];
-          sel[j] = t;
-          j = m;
-        }
-      }
-    }
-    for (const e of sel) finalists.push(e);
-  }
+function rankCmp(a, b) {
+  if (cCount[a] !== cCount[b]) return cCount[b] - cCount[a];
+  return wordCmp(a, b);
 }
-finalists.sort((a, b) => eCount[b] - eCount[a] || wordCmp(a, b));
 
-const take = finalists.length;
-let out = '';
-for (let k = 0; k < take; k++) {
-  const e = finalists[k];
-  out += buf.toString('latin1', eStart[e], eStart[e] + eLen[e]) + ' ' + eCount[e] + '\n';
+let winners;
+if (candN <= 10) {
+  winners = [];
+  for (let k = 0; k < candN; k++) winners.push(k);
+} else {
+  // Lomuto quickselect: rearrange counts so counts[9] is the 10th largest
+  const counts = new Int32Array(candN);
+  for (let k = 0; k < candN; k++) counts[k] = cCount[k];
+  let lo = 0;
+  let hi = counts.length - 1;
+  const target = 9;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const swapP = counts[mid]; counts[mid] = counts[hi]; counts[hi] = swapP;
+    const pivot = counts[hi];
+    let store = lo;
+    for (let j = lo; j < hi; j++) {
+      if (counts[j] > pivot) {
+        const tmp = counts[store]; counts[store] = counts[j]; counts[j] = tmp;
+        store++;
+      }
+    }
+    const tmp = counts[store]; counts[store] = counts[hi]; counts[hi] = tmp;
+    if (store === target) break;
+    if (store > target) hi = store - 1;
+    else lo = store + 1;
+  }
+  const threshold = counts[target];
+  const above = [];
+  const tied = [];
+  for (let k = 0; k < candN; k++) {
+    if (cCount[k] > threshold) above.push(k);
+    else if (cCount[k] === threshold) tied.push(k);
+  }
+  // only the lexicographically smallest few ties are needed: Lomuto
+  // quickselect them instead of sorting what can be tens of thousands of
+  // tied words. Afterwards the first `need` entries are the smallest.
+  const need = 10 - above.length;
+  if (tied.length > need) {
+    let lo = 0;
+    let hi = tied.length - 1;
+    const want = need - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const swapP = tied[mid]; tied[mid] = tied[hi]; tied[hi] = swapP;
+      const pivot = tied[hi];
+      let store = lo;
+      for (let j = lo; j < hi; j++) {
+        if (wordCmp(tied[j], pivot) < 0) {
+          const tmp = tied[store]; tied[store] = tied[j]; tied[j] = tmp;
+          store++;
+        }
+      }
+      const tmp = tied[store]; tied[store] = tied[hi]; tied[hi] = tmp;
+      if (store === want || store === want + 1) break;
+      if (store > want) hi = store - 1;
+      else lo = store + 1;
+    }
+    tied.length = need;
+  }
+  winners = above.concat(tied);
 }
-writeFileSync(outputDir + '/' + outName, out);
+winners.sort(rankCmp);
+
+// ---- write answer ----
+let out = '';
+for (let k = 0; k < winners.length; k++) {
+  const c = winners[k];
+  if (cStart[c] >= 0) {
+    out += Buffer.from(buf.buffer, cStart[c], cLen[c]).toString('latin1');
+  } else {
+    const code = cCode[c];
+    let w = String.fromCharCode((code & 31) + 96);
+    if (cLen[c] > 1) w += String.fromCharCode(((code >> 5) & 31) + 96);
+    if (cLen[c] > 2) w += String.fromCharCode(((code >> 10) & 31) + 96);
+    out += w;
+  }
+  out += ' ' + cCount[c] + '\n';
+}
+fs.mkdirSync(outDir, { recursive: true });
+fs.writeFileSync(outDir + '/' + id + '.out', out);
